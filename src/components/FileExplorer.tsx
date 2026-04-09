@@ -1,4 +1,7 @@
-import React, { useMemo, useCallback } from "react";
+import React, {
+  useMemo,
+  // useCallback
+} from "react";
 import { NodeType, NodeStatus, DiffStatus } from "../types";
 import type { MindMapNode } from "../types";
 
