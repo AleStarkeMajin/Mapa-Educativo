@@ -1,90 +1,177 @@
 import React, { useState } from "react";
 import type { User, UserRole, MindMapNode } from "../types";
+import {
+  db,
+  // handleFirestoreError,
+  // OperationType,
+  auth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  updateProfile,
+} from "../firebase";
+import { doc, getDoc, setDoc } from "firebase/firestore";
 
 interface AuthModalProps {
   onRegister: (user: User, initialNodes?: MindMapNode[]) => void;
   onLogin: (user: User, savedNodes: MindMapNode[], baseVersion: number) => void;
 }
 
-const STORAGE_USERS_DB = "nexus_users_database_v2";
-
 const AuthModal: React.FC<AuthModalProps> = ({ onRegister, onLogin }) => {
   const [isLoginMode, setIsLoginMode] = useState(true);
-  const [input, setInput] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
 
   const OWNER_EMAIL = "alejandro.starke@gmail.com";
 
-  const getUsersDB = (): any[] => {
-    const db = localStorage.getItem(STORAGE_USERS_DB);
-    return db ? JSON.parse(db) : [];
+  const handleGoogleSignIn = async () => {
+    setIsLoading(true);
+    setError("");
+    const provider = new GoogleAuthProvider();
+    try {
+      const result = await signInWithPopup(auth, provider);
+      const firebaseUser = result.user;
+      const userId = firebaseUser.uid;
+      const userEmail = firebaseUser.email || "";
+
+      const userDoc = await getDoc(doc(db, "users", userId));
+
+      if (userDoc.exists()) {
+        const userData = userDoc.data();
+        onLogin(
+          {
+            id: userId,
+            name: userData.name,
+            emailOrPhone: userData.emailOrPhone,
+            role: userData.role,
+          },
+          userData.nodes || [],
+          userData.baseVersion || 1,
+        );
+      } else {
+        const role: UserRole =
+          userEmail.toLowerCase() === OWNER_EMAIL ? "owner" : "student";
+        const newUserProfile: User = {
+          id: userId,
+          emailOrPhone: userEmail,
+          name: firebaseUser.displayName || name || "Usuario",
+          role: role,
+        };
+        await setDoc(doc(db, "users", userId), newUserProfile);
+        onRegister(newUserProfile);
+      }
+    } catch (e: any) {
+      console.error(e);
+      if (e.code === "auth/operation-not-allowed") {
+        setError(
+          "El inicio de sesión con Google no está habilitado en Firebase Console. Por favor, actívalo en la sección Authentication > Sign-in method.",
+        );
+      } else {
+        setError("Error al iniciar sesión con Google. Inténtalo de nuevo.");
+      }
+    } finally {
+      setIsLoading(false);
+    }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError("");
-
-    if (!input || (!isLoginMode && !name)) {
+    if (!email || !password || (!isLoginMode && !name)) {
       setError("Por favor, completa todos los campos.");
       return;
     }
 
-    const db = getUsersDB();
-    const normalizedInput = input.toLowerCase().trim();
+    setIsLoading(true);
+    setError("");
 
-    if (isLoginMode) {
-      // LOGIN LOGIC
-      const existingUser = db.find(
-        (u) => u.emailOrPhone.toLowerCase() === normalizedInput,
-      );
-      if (!existingUser) {
-        setError("Esta cuenta no existe. Por favor, regístrate primero.");
-        return;
+    try {
+      if (isLoginMode) {
+        const result = await signInWithEmailAndPassword(auth, email, password);
+        const userId = result.user.uid;
+        const userDoc = await getDoc(doc(db, "users", userId));
+
+        if (userDoc.exists()) {
+          const userData = userDoc.data();
+          onLogin(
+            {
+              id: userId,
+              name: userData.name,
+              emailOrPhone: userData.emailOrPhone,
+              role: userData.role,
+            },
+            userData.nodes || [],
+            userData.baseVersion || 1,
+          );
+        } else {
+          // Profile missing? Create one
+          const role: UserRole =
+            email.toLowerCase() === OWNER_EMAIL ? "owner" : "student";
+          const newUserProfile: User = {
+            id: userId,
+            emailOrPhone: email,
+            name: result.user.displayName || "Usuario",
+            role: role,
+          };
+          await setDoc(doc(db, "users", userId), newUserProfile);
+          onRegister(newUserProfile);
+        }
+      } else {
+        const result = await createUserWithEmailAndPassword(
+          auth,
+          email,
+          password,
+        );
+        const userId = result.user.uid;
+        await updateProfile(result.user, { displayName: name });
+
+        const role: UserRole =
+          email.toLowerCase() === OWNER_EMAIL ? "owner" : "student";
+        const newUserProfile: User = {
+          id: userId,
+          emailOrPhone: email,
+          name: name,
+          role: role,
+        };
+        await setDoc(doc(db, "users", userId), newUserProfile);
+        onRegister(newUserProfile);
       }
-
-      onLogin(
-        {
-          id: existingUser.id,
-          name: existingUser.name,
-          emailOrPhone: existingUser.emailOrPhone,
-          role: existingUser.role,
-        },
-        existingUser.nodes,
-        existingUser.baseVersion || 1,
-      );
-    } else {
-      // REGISTER LOGIC
-      const alreadyExists = db.find(
-        (u) => u.emailOrPhone.toLowerCase() === normalizedInput,
-      );
-      if (alreadyExists) {
-        setError("Ya existe una cuenta con este correo/teléfono.");
-        return;
+    } catch (e: any) {
+      console.error(e);
+      if (
+        e.code === "auth/user-not-found" ||
+        e.code === "auth/wrong-password" ||
+        e.code === "auth/invalid-credential"
+      ) {
+        setError("Credenciales incorrectas.");
+      } else if (e.code === "auth/email-already-in-use") {
+        setError("El correo ya está en uso.");
+      } else if (e.code === "auth/weak-password") {
+        setError("La contraseña es demasiado débil.");
+      } else if (e.code === "auth/operation-not-allowed") {
+        setError(
+          "El inicio de sesión con Correo/Contraseña no está habilitado en Firebase Console. Por favor, actívalo en la sección Authentication > Sign-in method.",
+        );
+      } else {
+        setError("Ocurrió un error. Inténtalo de nuevo.");
       }
-
-      const role: UserRole =
-        normalizedInput === OWNER_EMAIL ? "owner" : "student";
-      const newUserProfile: User = {
-        id: `user-${Date.now()}`,
-        emailOrPhone: normalizedInput,
-        name: name.trim(),
-        role: role,
-      };
-
-      onRegister(newUserProfile);
+    } finally {
+      setIsLoading(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-[2000] bg-slate-900 flex items-center justify-center p-4 overflow-hidden">
-      <div className="absolute top-0 left-0 w-full h-full overflow-hidden opacity-20 pointer-events-none">
+    <div className="fixed inset-0 z-[2000] bg-slate-900 overflow-y-auto flex items-center justify-center p-4">
+      <div className="absolute top-0 left-0 w-full h-full overflow-hidden opacity-20 pointer-events-none fixed">
         <div className="absolute -top-24 -left-24 w-96 h-96 bg-indigo-500 rounded-full blur-3xl"></div>
         <div className="absolute top-1/2 -right-24 w-80 h-80 bg-amber-500 rounded-full blur-3xl"></div>
       </div>
 
-      <div className="bg-white rounded-[40px] shadow-2xl max-w-md w-full p-10 relative z-10 animate-in zoom-in duration-500">
-        <div className="text-center mb-8">
+      <div className="bg-white rounded-[32px] sm:rounded-[40px] shadow-2xl max-w-md w-full p-6 sm:p-10 relative z-10 animate-in zoom-in duration-500 my-auto">
+        <div className="text-center mb-6 sm:mb-8">
           <div className="w-16 h-16 bg-indigo-600 rounded-2xl mx-auto flex items-center justify-center text-white text-2xl shadow-xl shadow-indigo-200 mb-6">
             <i className="fas fa-brain"></i>
           </div>
@@ -119,6 +206,32 @@ const AuthModal: React.FC<AuthModalProps> = ({ onRegister, onLogin }) => {
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-5">
+          <button
+            type="button"
+            onClick={handleGoogleSignIn}
+            disabled={isLoading}
+            className="w-full py-4 bg-white border-2 border-slate-100 text-slate-700 rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-slate-50 transition-all flex items-center justify-center gap-3 shadow-sm disabled:opacity-50"
+          >
+            {isLoading ? (
+              <i className="fas fa-spinner fa-spin"></i>
+            ) : (
+              <img
+                src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg"
+                alt="Google"
+                className="w-5 h-5"
+              />
+            )}
+            {isLoginMode ? "Entrar con Google" : "Registrarse con Google"}
+          </button>
+
+          <div className="flex items-center gap-4 my-6">
+            <div className="flex-1 h-px bg-slate-100"></div>
+            <span className="text-[10px] font-bold text-slate-300 uppercase tracking-widest">
+              O con tu cuenta
+            </span>
+            <div className="flex-1 h-px bg-slate-100"></div>
+          </div>
+
           {!isLoginMode && (
             <div>
               <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2 ml-1">
@@ -136,16 +249,32 @@ const AuthModal: React.FC<AuthModalProps> = ({ onRegister, onLogin }) => {
 
           <div>
             <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2 ml-1">
-              Correo o Teléfono
+              Correo Electrónico
             </label>
             <input
-              type="text"
-              value={input}
+              type="email"
+              value={email}
               onChange={(e) => {
-                setInput(e.target.value);
+                setEmail(e.target.value);
                 setError("");
               }}
               placeholder="email@ejemplo.com"
+              className="w-full px-5 py-4 bg-slate-50 border-2 border-transparent focus:border-indigo-500 focus:bg-white rounded-2xl outline-none transition-all font-medium text-slate-700 text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2 ml-1">
+              Contraseña
+            </label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                setError("");
+              }}
+              placeholder="••••••••"
               className="w-full px-5 py-4 bg-slate-50 border-2 border-transparent focus:border-indigo-500 focus:bg-white rounded-2xl outline-none transition-all font-medium text-slate-700 text-sm"
             />
           </div>
@@ -159,9 +288,16 @@ const AuthModal: React.FC<AuthModalProps> = ({ onRegister, onLogin }) => {
 
           <button
             type="submit"
-            className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-indigo-700 transition-all shadow-xl shadow-indigo-100 transform active:scale-95"
+            disabled={isLoading}
+            className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-indigo-700 transition-all shadow-xl shadow-indigo-100 transform active:scale-95 disabled:opacity-50"
           >
-            {isLoginMode ? "Iniciar Sesión" : "Crear Cuenta"}
+            {isLoading ? (
+              <i className="fas fa-spinner fa-spin"></i>
+            ) : isLoginMode ? (
+              "Iniciar Sesión"
+            ) : (
+              "Crear Cuenta"
+            )}
           </button>
         </form>
 

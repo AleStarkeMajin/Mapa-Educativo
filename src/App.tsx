@@ -1,7 +1,6 @@
-import { useState, useMemo, useCallback, useEffect } from "react";
+import React, { useState, useMemo, useCallback, useEffect } from "react";
 import type { MindMapNode, UserRole, PullRequest, User } from "./types";
 import { NodeStatus, NodeType } from "./types";
-
 import { INITIAL_NODES } from "./constants";
 import MapCanvas from "./components/MapCanvas";
 import Sidebar from "./components/Sidebar";
@@ -12,13 +11,27 @@ import ConfirmationModal from "./components/ConfirmationModal";
 import FileExplorer from "./components/FileExplorer";
 import UpdatePreviewModal from "./components/UpdatePreviewModal";
 import AuthModal from "./components/AuthModal";
+import type { User as FirebaseAuthUser } from "firebase/auth";
+import {
+  db,
+  handleFirestoreError,
+  OperationType,
+  auth,
+  // signInAnonymously,
+} from "./firebase";
+import {
+  doc,
+  setDoc,
+  onSnapshot,
+  collection,
+  updateDoc,
+  deleteDoc,
+  getDoc,
+  getDocFromServer,
+} from "firebase/firestore";
+import { onAuthStateChanged } from "firebase/auth";
 
-const STORAGE_MAIN = "nexus_main_nodes_v2";
-const STORAGE_PUBLISHED = "nexus_published_nodes_v2";
-const STORAGE_PR = "nexus_pending_prs_v2";
-const STORAGE_AUTH = "nexus_auth_v2";
-const STORAGE_USERS_DB = "nexus_users_database_v2";
-const MAIN_VERSION_KEY = "nexus_main_version";
+// const STORAGE_AUTH = "nexus_auth_v2";
 
 interface Toast {
   id: string;
@@ -26,48 +39,87 @@ interface Toast {
   type: "success" | "warning" | "info";
 }
 
-function App() {
+const App: React.FC = () => {
   // --- Estado de Autenticación ---
-  const [currentUser, setCurrentUser] = useState<User | null>(() => {
-    const saved = localStorage.getItem(STORAGE_AUTH);
-    return saved ? JSON.parse(saved) : null;
-  });
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [isProfileLoading, setIsProfileLoading] = useState(false);
 
-  const [role, setRole] = useState<UserRole>(() => {
-    const savedAuth = localStorage.getItem(STORAGE_AUTH);
-    if (savedAuth) {
-      const user = JSON.parse(savedAuth) as User;
-      return user.role;
-    }
-    return "student";
-  });
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(
+      auth,
+      async (fbUser: FirebaseAuthUser | null) => {
+        setIsAuthReady(false);
+        if (!fbUser) {
+          setCurrentUser(null);
+          setRole("student");
+          setIsAuthReady(true);
+          return;
+        }
+
+        setIsProfileLoading(true);
+        const userRef = doc(db, "users", fbUser.uid);
+        try {
+          const userDoc = await getDoc(userRef);
+          if (userDoc.exists()) {
+            const data = userDoc.data();
+            const userData: User = {
+              id: fbUser.uid,
+              name: data.name || fbUser.displayName || "Usuario",
+              emailOrPhone: data.email || data.emailOrPhone || "",
+              role: (data.role as UserRole) || "student",
+            };
+            setCurrentUser(userData);
+            setRole(userData.role);
+          } else {
+            const newProfile: User = {
+              id: fbUser.uid,
+              name: fbUser.displayName || fbUser.email || "Usuario",
+              emailOrPhone: fbUser.email || "",
+              role: "student",
+            };
+            try {
+              await setDoc(userRef, newProfile, { merge: true });
+              setCurrentUser(newProfile);
+              setRole(newProfile.role);
+            } catch (e) {
+              console.error("Error creating user profile:", e);
+              try {
+                handleFirestoreError(
+                  e,
+                  OperationType.WRITE,
+                  `users/${fbUser.uid}`,
+                );
+              } catch {
+                /* guardamos el fallo en consola, no rompemos el listener */
+              }
+              setCurrentUser(null);
+            }
+          }
+        } catch (e) {
+          console.error("Error fetching user profile:", e);
+          setCurrentUser(null);
+        } finally {
+          setIsProfileLoading(false);
+          setIsAuthReady(true);
+        }
+      },
+    );
+    return () => unsubAuth();
+  }, []);
+
+  const [role, setRole] = useState<UserRole>("student");
 
   const [viewMode, setViewMode] = useState<"main" | "personal" | "review">(
     "main",
   );
 
   // --- Datos Globales ---
-  // mainNodes actúa como borrador para el Propietario en modo 'main'
-  const [mainNodes, setMainNodes] = useState<MindMapNode[]>(() => {
-    const saved = localStorage.getItem(STORAGE_MAIN);
-    return saved ? JSON.parse(saved) : INITIAL_NODES;
-  });
-
-  // publishedNodes es lo que los estudiantes ven y de donde derivan sus ramas
-  const [publishedNodes, setPublishedNodes] = useState<MindMapNode[]>(() => {
-    const saved = localStorage.getItem(STORAGE_PUBLISHED);
-    return saved ? JSON.parse(saved) : INITIAL_NODES;
-  });
-
-  const [mainVersion, setMainVersion] = useState<number>(() => {
-    return Number(localStorage.getItem(MAIN_VERSION_KEY)) || 1;
-  });
-
-  const [pendingPRs, setPendingPRs] = useState<PullRequest[]>(() => {
-    const saved = localStorage.getItem(STORAGE_PR);
-    return saved ? JSON.parse(saved) : [];
-  });
-
+  const [mainNodes, setMainNodes] = useState<MindMapNode[]>(INITIAL_NODES);
+  const [publishedNodes, setPublishedNodes] =
+    useState<MindMapNode[]>(INITIAL_NODES);
+  const [mainVersion, setMainVersion] = useState<number>(1);
+  const [pendingPRs, setPendingPRs] = useState<PullRequest[]>([]);
   const [userNodes, setUserNodes] = useState<MindMapNode[] | null>(null);
   const [userBaseVersion, setUserBaseVersion] = useState<number>(1);
 
@@ -112,43 +164,137 @@ function App() {
     [],
   );
 
-  // --- Persistencia Global ---
+  // --- Firestore Sync ---
   useEffect(() => {
-    localStorage.setItem(STORAGE_MAIN, JSON.stringify(mainNodes));
-  }, [mainNodes]);
+    const testConnection = async () => {
+      try {
+        await getDocFromServer(doc(db, "metadata", "config"));
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message.includes("the client is offline")
+        ) {
+          console.error("Please check your Firebase configuration.");
+        }
+      }
+    };
+    testConnection();
+  }, []);
+
   useEffect(() => {
-    localStorage.setItem(STORAGE_PUBLISHED, JSON.stringify(publishedNodes));
-  }, [publishedNodes]);
+    if (!isAuthReady) return;
+
+    const unsubMain = onSnapshot(
+      doc(db, "main_map", "nodes"),
+      (snapshot) => {
+        if (snapshot.exists()) {
+          setMainNodes(snapshot.data().nodes || INITIAL_NODES);
+        } else if (role === "owner") {
+          setDoc(doc(db, "main_map", "nodes"), { nodes: INITIAL_NODES }).catch(
+            (e) =>
+              handleFirestoreError(e, OperationType.WRITE, "main_map/nodes"),
+          );
+        }
+      },
+      (error) => {
+        if (role === "owner")
+          handleFirestoreError(error, OperationType.GET, "main_map/nodes");
+      },
+    );
+
+    const unsubPublished = onSnapshot(
+      doc(db, "published_map", "nodes"),
+      (snapshot) => {
+        if (snapshot.exists()) {
+          setPublishedNodes(snapshot.data().nodes || INITIAL_NODES);
+        } else if (role === "owner") {
+          setDoc(doc(db, "published_map", "nodes"), {
+            nodes: INITIAL_NODES,
+          }).catch((e) =>
+            handleFirestoreError(e, OperationType.WRITE, "published_map/nodes"),
+          );
+        }
+      },
+      (error) =>
+        handleFirestoreError(error, OperationType.GET, "published_map/nodes"),
+    );
+
+    const unsubMetadata = onSnapshot(
+      doc(db, "metadata", "config"),
+      (snapshot) => {
+        if (snapshot.exists()) {
+          setMainVersion(snapshot.data().mainVersion || 1);
+        } else if (role === "owner") {
+          setDoc(doc(db, "metadata", "config"), { mainVersion: 1 }).catch((e) =>
+            handleFirestoreError(e, OperationType.WRITE, "metadata/config"),
+          );
+        }
+      },
+      (error) =>
+        handleFirestoreError(error, OperationType.GET, "metadata/config"),
+    );
+
+    const unsubPRs = onSnapshot(
+      collection(db, "pull_requests"),
+      (snapshot) => {
+        const prs = snapshot.docs.map((d) => d.data() as PullRequest);
+        setPendingPRs(prs);
+      },
+      (error) => {
+        if (role === "owner")
+          handleFirestoreError(error, OperationType.GET, "pull_requests");
+      },
+    );
+
+    return () => {
+      unsubMain();
+      unsubPublished();
+      unsubMetadata();
+      unsubPRs();
+    };
+  }, [role, isAuthReady]);
+
   useEffect(() => {
-    localStorage.setItem(MAIN_VERSION_KEY, mainVersion.toString());
-  }, [mainVersion]);
-  useEffect(() => {
-    localStorage.setItem(STORAGE_PR, JSON.stringify(pendingPRs));
-  }, [pendingPRs]);
+    if (!isAuthReady || !currentUser) return;
+    const unsubUser = onSnapshot(
+      doc(db, "users", currentUser.id),
+      (snapshot) => {
+        if (snapshot.exists()) {
+          const data = snapshot.data();
+          if (data.nodes) setUserNodes(data.nodes);
+          if (data.baseVersion) setUserBaseVersion(data.baseVersion);
+        }
+      },
+      (error) =>
+        handleFirestoreError(
+          error,
+          OperationType.GET,
+          `users/${currentUser.id}`,
+        ),
+    );
+
+    return () => unsubUser();
+  }, [currentUser, isAuthReady]);
 
   const syncUserToDB = useCallback(
-    (nodes: MindMapNode[] | null, baseVer: number, user: User | null) => {
+    async (nodes: MindMapNode[] | null, baseVer: number, user: User | null) => {
       if (!user) return;
-      const db = JSON.parse(localStorage.getItem(STORAGE_USERS_DB) || "[]");
-      const userIndex = db.findIndex(
-        (u: any) =>
-          u.emailOrPhone.toLowerCase() === user.emailOrPhone.toLowerCase(),
-      );
-      if (userIndex !== -1) {
-        db[userIndex] = { ...db[userIndex], nodes, baseVersion: baseVer };
-      } else {
-        db.push({ ...user, nodes, baseVersion: baseVer });
+      try {
+        await setDoc(
+          doc(db, "users", user.id),
+          {
+            ...user,
+            nodes,
+            baseVersion: baseVer,
+          },
+          { merge: true },
+        );
+      } catch (e) {
+        handleFirestoreError(e, OperationType.WRITE, `users/${user.id}`);
       }
-      localStorage.setItem(STORAGE_USERS_DB, JSON.stringify(db));
     },
     [],
   );
-
-  useEffect(() => {
-    if (currentUser && userNodes) {
-      syncUserToDB(userNodes, userBaseVersion, currentUser);
-    }
-  }, [userNodes, userBaseVersion, currentUser, syncUserToDB]);
 
   // --- Lógica de Publicación Propietario ---
   const isMainDirty = useMemo(() => {
@@ -162,24 +308,29 @@ function App() {
       message:
         "Todos los cambios realizados en el borrador principal se harán visibles para todos los estudiantes y se incrementará el número de versión.",
       type: "info",
-      onConfirm: () => {
-        setPublishedNodes([...mainNodes]);
-        setMainVersion((v) => v + 1);
-        addToast("Nueva versión publicada correctamente", "success");
+      onConfirm: async () => {
+        try {
+          await setDoc(doc(db, "published_map", "nodes"), { nodes: mainNodes });
+          await updateDoc(doc(db, "metadata", "config"), {
+            mainVersion: mainVersion + 1,
+          });
+          addToast("Nueva versión publicada correctamente", "success");
+        } catch (e) {
+          handleFirestoreError(e, OperationType.WRITE, "publish");
+        }
         setPendingConfirmation(null);
       },
     });
   };
 
-  const handleRegister = (user: User) => {
+  const handleRegister = async (user: User) => {
     setCurrentUser(user);
     setRole(user.role);
     const nodesToUse = [...publishedNodes];
     setUserNodes(nodesToUse);
     setUserBaseVersion(mainVersion);
     setViewMode("main");
-    localStorage.setItem(STORAGE_AUTH, JSON.stringify(user));
-    syncUserToDB(nodesToUse, mainVersion, user);
+    await syncUserToDB(nodesToUse, mainVersion, user);
     addToast(`¡Bienvenido, ${user.name}!`, "info");
   };
 
@@ -193,17 +344,21 @@ function App() {
     setUserNodes(savedNodes);
     setUserBaseVersion(baseVersion);
     setViewMode("main");
-    localStorage.setItem(STORAGE_AUTH, JSON.stringify(user));
     addToast(`Hola de nuevo, ${user.name}`, "info");
   };
 
-  const handleLogout = () => {
-    localStorage.removeItem(STORAGE_AUTH);
-    setCurrentUser(null);
-    setUserNodes(null);
-    setRole("student");
-    setViewMode("main");
-    addToast("Sesión cerrada correctamente", "info");
+  const handleLogout = async () => {
+    try {
+      await auth.signOut();
+      setCurrentUser(null);
+      setUserNodes(null);
+      setRole("student");
+      setViewMode("main");
+      addToast("Sesión cerrada correctamente", "info");
+    } catch (e) {
+      console.error("Error signing out:", e);
+      addToast("Error al cerrar sesión", "warning");
+    }
   };
 
   const isNodeModified = useCallback((m: MindMapNode, u: MindMapNode) => {
@@ -289,7 +444,7 @@ function App() {
     setUpdatePreviewData({ added, modified, removed });
   }, [userNodes, publishedNodes, mainVersion, isNodeModified]);
 
-  const handleUpdateFromMain = () => {
+  const handleUpdateFromMain = async () => {
     if (!userNodes || !updatePreviewData) return;
     let newUserNodes = [...publishedNodes];
     userNodes.forEach((uNode) => {
@@ -303,40 +458,54 @@ function App() {
     });
     setUserNodes(newUserNodes);
     setUserBaseVersion(mainVersion);
+    await syncUserToDB(newUserNodes, mainVersion, currentUser);
     setUpdatePreviewData(null);
     addToast("Rama actualizada con éxito", "success");
   };
 
-  const handleSubmitPR = () => {
+  const handleSubmitPR = async () => {
     if (!userNodes || !currentUser) return;
+    const prId = `pr-${Date.now()}`;
     const newPR: PullRequest = {
-      id: `pr-${Date.now()}`,
+      id: prId,
       userId: currentUser.id,
       userName: currentUser.name,
       nodes: userNodes,
       timestamp: Date.now(),
       status: "pending",
     };
-    setPendingPRs((prev) => [...prev, newPR]);
-    addToast("Propuesta enviada al mentor", "info");
+    try {
+      await setDoc(doc(db, "pull_requests", prId), newPR);
+      addToast("Propuesta enviada al mentor", "info");
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, `pull_requests/${prId}`);
+    }
   };
 
-  const handleAcceptPR = (pr: PullRequest) => {
-    setMainNodes(pr.nodes);
-    setPendingPRs((prev) => prev.filter((p) => p.id !== pr.id));
-    setActivePR(null);
-    setViewMode("main");
-    addToast(
-      "Propuesta aceptada en borrador. Recuerda publicar para aplicar los cambios.",
-      "info",
-    );
+  const handleAcceptPR = async (pr: PullRequest) => {
+    try {
+      await setDoc(doc(db, "main_map", "nodes"), { nodes: pr.nodes });
+      await deleteDoc(doc(db, "pull_requests", pr.id));
+      setActivePR(null);
+      setViewMode("main");
+      addToast(
+        "Propuesta aceptada en borrador. Recuerda publicar para aplicar los cambios.",
+        "info",
+      );
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, "accept_pr");
+    }
   };
 
-  const handleRejectPR = (pr: PullRequest) => {
-    setPendingPRs((prev) => prev.filter((p) => p.id !== pr.id));
-    setActivePR(null);
-    setViewMode("main");
-    addToast("Propuesta rechazada", "warning");
+  const handleRejectPR = async (pr: PullRequest) => {
+    try {
+      await deleteDoc(doc(db, "pull_requests", pr.id));
+      setActivePR(null);
+      setViewMode("main");
+      addToast("Propuesta rechazada", "warning");
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, "reject_pr");
+    }
   };
 
   const confirmDelete = useCallback(
@@ -346,13 +515,16 @@ function App() {
         title: "¿Eliminar tema?",
         message: `Estás a punto de eliminar "${nodeLabel}". Esta acción no se puede deshacer.`,
         type: "danger",
-        onConfirm: () => {
+        onConfirm: async () => {
           const updater = (prev: MindMapNode[]) =>
             prev.filter((n) => n.id !== nodeId);
           if (viewMode === "main" && role === "owner") {
-            setMainNodes(updater);
+            const newNodes = updater(mainNodes);
+            await setDoc(doc(db, "main_map", "nodes"), { nodes: newNodes });
           } else {
-            setUserNodes((prev) => updater(prev || []));
+            const newNodes = updater(userNodes || []);
+            setUserNodes(newNodes);
+            await syncUserToDB(newNodes, userBaseVersion, currentUser);
           }
           setSelectedNodeId(null);
           addToast("Tema eliminado correctamente", "warning");
@@ -360,20 +532,40 @@ function App() {
         },
       });
     },
-    [viewMode, role, addToast],
+    [
+      viewMode,
+      role,
+      addToast,
+      mainNodes,
+      userNodes,
+      userBaseVersion,
+      currentUser,
+      syncUserToDB,
+    ],
   );
 
   const handleUpdateNode = useCallback(
-    (updatedNode: MindMapNode) => {
+    async (updatedNode: MindMapNode) => {
       const updater = (prev: MindMapNode[]) =>
         prev.map((n) => (n.id === updatedNode.id ? updatedNode : n));
       if (viewMode === "main" && role === "owner") {
-        setMainNodes(updater);
+        const newNodes = updater(mainNodes);
+        await setDoc(doc(db, "main_map", "nodes"), { nodes: newNodes });
       } else {
-        setUserNodes((prev) => updater(prev || []));
+        const newNodes = updater(userNodes || []);
+        setUserNodes(newNodes);
+        await syncUserToDB(newNodes, userBaseVersion, currentUser);
       }
     },
-    [viewMode, role],
+    [
+      viewMode,
+      role,
+      mainNodes,
+      userNodes,
+      userBaseVersion,
+      currentUser,
+      syncUserToDB,
+    ],
   );
 
   const expandAncestors = useCallback(
@@ -450,23 +642,23 @@ function App() {
     [activeNodes, selectedNodeId],
   );
 
-  useEffect(() => {
-    if (currentUser && !userNodes) {
-      const db = JSON.parse(localStorage.getItem(STORAGE_USERS_DB) || "[]");
-      const userEntry = db.find(
-        (u: any) =>
-          u.emailOrPhone.toLowerCase() ===
-          currentUser.emailOrPhone.toLowerCase(),
-      );
-      if (userEntry) {
-        setUserNodes(userEntry.nodes);
-        setUserBaseVersion(userEntry.baseVersion || 1);
-      } else {
-        setUserNodes([...publishedNodes]);
-        setUserBaseVersion(mainVersion);
-      }
-    }
-  }, [currentUser, userNodes, publishedNodes, mainVersion]);
+  if (!isAuthReady || isProfileLoading) {
+    return (
+      <div className="h-screen w-screen bg-slate-900 flex flex-col items-center justify-center gap-6">
+        <div className="w-16 h-16 bg-indigo-600 rounded-2xl flex items-center justify-center text-white text-2xl shadow-2xl shadow-indigo-500/20 animate-pulse">
+          <i className="fas fa-brain"></i>
+        </div>
+        <div className="flex flex-col items-center gap-2">
+          <div className="w-48 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+            <div className="h-full bg-indigo-500 animate-progress origin-left"></div>
+          </div>
+          <span className="text-[10px] font-black text-slate-500 uppercase tracking-[0.2em]">
+            Conectando con Nexus...
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   if (!currentUser) {
     return <AuthModal onRegister={handleRegister} onLogin={handleLogin} />;
@@ -493,6 +685,7 @@ function App() {
           </div>
         ))}
       </div>
+
       <Header
         nodes={activeNodes}
         user={currentUser}
@@ -519,6 +712,7 @@ function App() {
         onOpenExplorer={() => setIsExplorerOpen(true)}
         onLogout={handleLogout}
       />
+
       <FileExplorer
         nodes={activeNodes}
         baselineNodes={publishedNodes}
@@ -537,6 +731,7 @@ function App() {
         selectedNodeId={selectedNodeId}
         diffMode={viewMode !== "main"}
       />
+
       <div className="flex flex-1 relative overflow-hidden">
         <div className="flex-1 relative bg-white">
           <MapCanvas
@@ -629,9 +824,12 @@ function App() {
                 ? `Se actualizará la información de "${selectedNode.label}".`
                 : "Se añadirá este nuevo tema a la estructura actual.",
               type: "info",
-              onConfirm: () => {
+              onConfirm: async () => {
                 if (selectedNode) {
-                  handleUpdateNode({ ...selectedNode, ...data } as MindMapNode);
+                  await handleUpdateNode({
+                    ...selectedNode,
+                    ...data,
+                  } as MindMapNode);
                   addToast("Cambios guardados correctamente");
                 } else {
                   const newNode = {
@@ -639,9 +837,14 @@ function App() {
                     id: `node-${Date.now()}`,
                   } as MindMapNode;
                   if (viewMode === "main" && role === "owner") {
-                    setMainNodes((p) => [...p, newNode]);
+                    const newNodes = [...mainNodes, newNode];
+                    await setDoc(doc(db, "main_map", "nodes"), {
+                      nodes: newNodes,
+                    });
                   } else {
-                    setUserNodes((p) => [...(p || []), newNode]);
+                    const newNodes = [...(userNodes || []), newNode];
+                    setUserNodes(newNodes);
+                    await syncUserToDB(newNodes, userBaseVersion, currentUser);
                   }
                   addToast("Tema creado con éxito");
                 }
@@ -744,6 +947,6 @@ function App() {
       )}
     </div>
   );
-}
+};
 
 export default App;
